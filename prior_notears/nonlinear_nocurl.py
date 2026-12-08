@@ -39,19 +39,7 @@ def _bottleneck_paths(W, w_thres, path_pairs, coefficient=None):
         return np.empty(0) if coefficient is None else (np.empty(0), np.zeros(W.size))
     d = len(W)
     support = W > 0
-    # Kahn's algorithm on the support.
-    indegree = support.sum(axis=0)
-    ready = list(np.flatnonzero(indegree == 0))
-    order = []
-    while ready:
-        u = ready.pop()
-        order.append(u)
-        for v in np.flatnonzero(support[u]):
-            indegree[v] -= 1
-            if indegree[v] == 0:
-                ready.append(v)
-    if len(order) < d:
-        raise ValueError("Bottleneck path strength needs an acyclic support (fixed order)")
+    order = _topological_order(support)
     sources = sorted({int(i) for i, _ in path_pairs})
     row = {s: k for k, s in enumerate(sources)}
     rows = np.arange(len(sources))
@@ -88,24 +76,9 @@ def _bottleneck_paths(W, w_thres, path_pairs, coefficient=None):
     return values, gradient.reshape(-1)
 
 
-def _soft_bottleneck_paths(W, w_thres, path_pairs, coefficient=None, beta=50.0):
-    """Smoothing of the bottleneck path strength (used only by the solver).
-
-    Same dynamic programme as _bottleneck_paths with both max and min replaced
-    by log-sum-exp at temperature beta:
-        m_uv = -(1/beta) log(exp(-beta b_u) + exp(-beta W_uv))   (soft-min)
-        b_v  =  (1/beta) log sum_u exp(beta m_uv)                  (soft-max)
-    Each node errs by at most log(#parents)/beta (max, upwards) or log(2)/beta
-    (min, downwards), so |b - B| <= (d-1) log(d)/beta -> 0 as beta -> inf.
-    It is NOT a valid feasibility certificate at finite beta (it can
-    overestimate B); the AL checks feasibility with the exact
-    _bottleneck_paths and anneals beta upward.
-    """
-    W = np.abs(np.asarray(W, dtype=float))
-    if len(path_pairs) == 0:
-        return np.empty(0) if coefficient is None else (np.empty(0), np.zeros(W.size))
-    d = len(W)
-    support = W > 0
+def _topological_order(support):
+    """Kahn's algorithm on a boolean adjacency matrix (raises if cyclic)."""
+    d = len(support)
     indegree = support.sum(axis=0)
     ready = list(np.flatnonzero(indegree == 0))
     order = []
@@ -118,46 +91,110 @@ def _soft_bottleneck_paths(W, w_thres, path_pairs, coefficient=None, beta=50.0):
                 ready.append(v)
     if len(order) < d:
         raise ValueError("Bottleneck path strength needs an acyclic support (fixed order)")
+    return order
+
+
+def _soft_bottleneck_forward(W, path_pairs, beta):
+    """Forward pass of the smoothed bottleneck DP (used only by the solver).
+
+    Same dynamic programme as _bottleneck_paths with both max and min replaced
+    by log-sum-exp at temperature beta, for every source s of a prior pair:
+        m_uv = -(1/beta) log(exp(-beta b_u) + exp(-beta W_uv))   (soft-min)
+        b_v  =  (1/beta) log sum_u exp(beta m_uv)                  (soft-max)
+    with b_s = +inf (so m_sv = W_sv) and unreachable nodes excluded. Each node
+    errs by at most log(#parents)/beta (max, upwards) or log(2)/beta (min,
+    downwards), so |b - B| <= (d-1) log(d)/beta -> 0 as beta -> inf.
+
+    The DP is sequential along the topological order (the support of W is
+    dense under the fixed order, so there is one node per layer); each step is
+    vectorized over all sources and parents. The local derivatives
+    dm_uv/db_u = sigmoid(beta (W_uv - b_u)) and db_v/dm_uv = softmax weights
+    are stored, so _soft_bottleneck_backward needs no second forward pass.
+    """
+    W = np.abs(np.asarray(W, dtype=float))
+    d = len(W)
+    support = W > 0
+    order = _topological_order(support)
     sources = sorted({int(i) for i, _ in path_pairs})
     row = {s: k for k, s in enumerate(sources)}
-    weights = torch.tensor(W, dtype=torch.float64, requires_grad=coefficient is not None)
-    is_source = torch.tensor(np.arange(d)[None, :] == np.array(sources)[:, None])
-    minus_inf = torch.full((len(sources),), -np.inf, dtype=torch.float64)
-    plus_inf = torch.full((len(sources),), np.inf, dtype=torch.float64)
-    strength = {}
+    rows = np.arange(len(sources))
+    is_source = np.zeros((len(sources), d), dtype=bool)
+    is_source[rows, sources] = True
+    reach = is_source.copy()
+    # Finite placeholder 0 for sources (+inf) and unreachable nodes (-inf);
+    # is_source / reach carry that information.
+    strength = np.zeros((len(sources), d))
+    steps = []
     for v in order:
         parents = np.flatnonzero(support[:, v])
-        if parents.size:
-            incoming = torch.stack([strength[int(u)] for u in parents], dim=1)
-            edge = weights[parents, v][None, :].expand_as(incoming)
-            # Soft-min on finite strengths; sources (+inf) give exactly W_uv,
-            # unreachable parents (-inf) stay -inf. Infinite entries are
-            # swapped for finite ones first so no NaN gradients leak.
-            finite = torch.where(torch.isfinite(incoming), incoming, edge)
-            soft_min = -torch.logsumexp(torch.stack((-beta * finite, -beta * edge)), dim=0) / beta
-            candidates = torch.where(torch.isposinf(incoming), edge, soft_min)
-            candidates = torch.where(torch.isneginf(incoming),
-                                     torch.full_like(candidates, -np.inf), candidates)
-            unreachable = torch.isneginf(candidates).all(dim=1)
-            safe = torch.where(unreachable[:, None], torch.zeros_like(candidates), candidates)
-            column = torch.where(unreachable, minus_inf,
-                                 torch.logsumexp(beta * safe, dim=1) / beta)
-        else:
-            column = minus_inf
-        strength[int(v)] = torch.where(is_source[:, v], plus_inf, column)
-    values = torch.stack([strength[int(j)][row[int(i)]] for i, j in path_pairs])
-    reachable = torch.isfinite(values)
-    values_np = torch.where(reachable, values, torch.zeros_like(values)).detach().numpy()
+        if not parents.size:
+            continue
+        b = strength[:, parents]
+        w = W[parents, v][None, :]
+        source_parent = is_source[:, parents]
+        valid = reach[:, parents]
+        diff = beta * (w - b)
+        # Soft-min, stable form: min(b, w) - log(1 + exp(-beta |b - w|)) / beta.
+        soft_min = np.minimum(b, w) - np.log1p(np.exp(-np.abs(diff))) / beta
+        soft_min = np.where(source_parent, w, soft_min)
+        sigma = np.where(source_parent, 0.0, 0.5 * (1.0 + np.tanh(0.5 * diff)))
+        z = np.where(valid, beta * soft_min, -np.inf)
+        z_max = z.max(axis=1, keepdims=True)
+        any_valid = np.isfinite(z_max[:, 0])
+        z_max = np.where(np.isfinite(z_max), z_max, 0.0)
+        e = np.exp(z - z_max)
+        total = e.sum(axis=1, keepdims=True)
+        total = np.where(total > 0, total, 1.0)
+        softmax = e / total
+        update = any_valid & ~is_source[:, v]
+        strength[update, v] = ((z_max[:, 0] + np.log(total[:, 0])) / beta)[update]
+        reach[:, v] |= any_valid
+        steps.append((v, parents, softmax, sigma))
+    index = np.array([[row[int(i)], int(j)] for i, j in path_pairs], dtype=int)
+    reachable = reach[index[:, 0], index[:, 1]]
+    values = np.where(reachable, strength[index[:, 0], index[:, 1]], 0.0)
+    return {"values": values, "reachable": reachable, "index": index, "steps": steps,
+            "is_source": is_source, "reach": reach, "shape": W.shape}
+
+
+def _soft_bottleneck_backward(state, coefficient):
+    """Gradient of sum_k coefficient_k b_k (reachable pairs) w.r.t. W, flattened.
+
+    Reverse-mode pass through the stored DP steps (reverse topological order):
+    the adjoint of b_v is split over its parents by the softmax weights; the
+    part sent through m_uv goes to b_u with weight sigma_uv and to W_uv with
+    weight 1 - sigma_uv (sigma = 0 for a source parent, where m_uv = W_uv).
+    """
+    coefficient = np.asarray(coefficient, dtype=float)
+    adjoint = np.zeros(state["reach"].shape)
+    index = state["index"]
+    keep = state["reachable"]
+    np.add.at(adjoint, (index[keep, 0], index[keep, 1]), coefficient[keep])
+    gradient = np.zeros(state["shape"])
+    active = state["reach"] & ~state["is_source"]
+    for v, parents, softmax, sigma in reversed(state["steps"]):
+        g = np.where(active[:, v], adjoint[:, v], 0.0)
+        if not g.any():
+            continue
+        g_m = g[:, None] * softmax
+        gradient[parents, v] += (g_m * (1.0 - sigma)).sum(axis=0)
+        adjoint[:, parents] += g_m * sigma
+    return gradient.reshape(-1)
+
+
+def _soft_bottleneck_paths(W, w_thres, path_pairs, coefficient=None, beta=50.0):
+    """Smoothed bottleneck strengths (and gradient); see _soft_bottleneck_forward.
+
+    The smoothing can overestimate B at finite beta; the smoothing AL handles
+    this by annealing beta to beta_max with (d-1)log(d)/beta_max + prior_tol
+    < epsilon - threshold. w_thres is unused (shared interface).
+    """
+    if len(path_pairs) == 0:
+        return np.empty(0) if coefficient is None else (np.empty(0), np.zeros(np.size(W)))
+    state = _soft_bottleneck_forward(W, path_pairs, beta)
     if coefficient is None:
-        return values_np
-    coefficient = torch.as_tensor(np.asarray(coefficient, dtype=float))
-    objective = (coefficient[reachable] * values[reachable]).sum()
-    if objective.requires_grad:
-        objective.backward()
-        gradient = weights.grad.numpy()
-    else:
-        gradient = np.zeros_like(W)
-    return values_np, gradient.reshape(-1).copy()
+        return state["values"].copy()
+    return state["values"].copy(), _soft_bottleneck_backward(state, coefficient)
 
 
 class _PriorConstraints:
@@ -170,6 +207,7 @@ class _PriorConstraints:
         self.epsilon = epsilon
         self.bottleneck_beta = float(bottleneck_beta)
         self.smoothed = path_measure == "bottleneck" and not compare and bottleneck_beta > 0
+        self._soft_cache = None
         equalities = [
             (linear_nocurl._forbid_edges, "forbid_edge_pairs"),
             (linear_nocurl._forbid_paths, "forbid_path_pairs"),
@@ -207,8 +245,20 @@ class _PriorConstraints:
     def _bottleneck_measure(self, W, w_thres, path_pairs, coefficient=None, exact=False):
         if exact or self.bottleneck_beta <= 0:
             return _bottleneck_paths(W, w_thres, path_pairs, coefficient)
-        return _soft_bottleneck_paths(W, w_thres, path_pairs, coefficient,
-                                      beta=self.bottleneck_beta)
+        # Each objective evaluation calls residuals() then gradient() on the
+        # same W: run the smoothed DP forward once and reuse its stored local
+        # derivatives for the backward pass.
+        W = np.abs(np.asarray(W, dtype=float))
+        key = (self.bottleneck_beta, id(path_pairs))
+        cache = self._soft_cache
+        if cache is None or cache[0] != key or not np.array_equal(cache[1], W):
+            cache = self._soft_cache = (key, W.copy(),
+                                        _soft_bottleneck_forward(W, path_pairs,
+                                                                 self.bottleneck_beta))
+        state = cache[2]
+        if coefficient is None:
+            return state["values"].copy()
+        return state["values"].copy(), _soft_bottleneck_backward(state, coefficient)
 
     def residuals(self, weights, exact=False):
         """Residuals of the solver's (possibly smoothed) measure; exact=True
@@ -473,14 +523,18 @@ def notears_nonlinear(
     weight_bound=None,
     revive_dead_targets=False, revive_tol=1e-3, loss_type="l2",
     penalty="l1", mcp_delta=0.2,
-    order=None, theta_init="order_fit", init_seed=None,
+    order=None, resit_options=None, theta_init="order_fit", init_seed=None,
     return_initialization=False,
 ):
     """Order-based NoCurl fit with structural priors.
 
-    Step 1 (order): the causal order is `order` (e.g. RESIT's, earliest node
-    first) if given, otherwise the reachability order of our own order-guided
-    MLP initialization. Either way it is repaired to respect every prior.
+    Step 1 (order): order="resit" estimates the causal order with RESIT on X
+    (order phase only, with the priors as partial orders; resit_options =
+    seed, max_depth, n_estimators) inside this step, so its time is part of
+    running_time_order. A list `order` (earliest node first, e.g. read from a
+    saved RESIT result for quick tests) is used as given. order=None uses the
+    reachability order of our own order-guided MLP initialization. Either way
+    the order is repaired to respect every prior.
     Step 2 (theta_init="order_fit"): a default-initialized NOTEARS-MLP is fitted
     under the order mask without priors (the order makes it acyclic, so this is
     one plain L-BFGS fit). Step 3: the prior constraints are added and the
@@ -519,6 +573,8 @@ def notears_nonlinear(
     priors = {} if prior_knowledge is None else prior_knowledge
     if theta_init not in ("order_fit", "projected"):
         raise ValueError("theta_init must be 'order_fit' or 'projected'")
+    if isinstance(order, str) and order != "resit":
+        raise ValueError("order must be None, 'resit', or a permutation of the nodes")
     if order is not None and theta_init == "projected":
         raise ValueError("theta_init='projected' needs our own initialization order")
 
@@ -561,7 +617,14 @@ def notears_nonlinear(
             "p_init_original": p_original,
         })
     else:
-        order_source = "external"
+        if isinstance(order, str):
+            from prior_notears.nonlinear_resit import resit_order, resit_prior_matrix
+            order_source = "resit"
+            order = resit_order(np.asarray(X, dtype=float), resit_prior_matrix(priors, d),
+                                **(resit_options or {"seed": 0}))
+            order_info["resit_causal_order"] = order
+        else:
+            order_source = "external"
         order = [int(v) for v in order]
         if sorted(order) != list(range(d)):
             raise ValueError("order must be a permutation of the node indices")
@@ -723,9 +786,15 @@ def main():
                         help="re-initialize prior targets whose MLP collapsed to ~0 before the AL fit")
     parser.add_argument("--revive_tol", type=float, default=1e-3)
     parser.add_argument("--order_source", choices=("init", "resit"), default="init",
-                        help="step-1 causal order: our order-guided initialization or a RESIT result")
+                        help="step-1 causal order: our order-guided initialization or RESIT "
+                             "(estimated in step 1 and timed, unless --order_file is given)")
     parser.add_argument("--order_file", type=Path, default=None,
-                        help="RESIT result JSON of the same data set (for --order_source resit)")
+                        help="quick tests only: read the order from a RESIT result JSON of the "
+                             "same data set instead of running RESIT (its time is then not "
+                             "included in the running time)")
+    parser.add_argument("--resit_max_depth", type=int, default=4,
+                        help="RESIT order: RandomForestRegressor max_depth (as nonlinear_resit.py)")
+    parser.add_argument("--resit_n_estimators", type=int, default=100)
     parser.add_argument("--theta_init", choices=("order_fit", "projected"), default="order_fit",
                         help="order_fit: default MLP fitted under the order without priors; "
                              "projected: earlier variant projecting the step-1 weights")
@@ -735,9 +804,16 @@ def main():
 
     order = None
     order_extra = {}
-    if args.order_source == "resit":
-        if args.order_file is None:
-            parser.error("--order_source resit needs --order_file")
+    if args.order_source == "resit" and args.order_file is None:
+        # Main setting: RESIT runs inside step 1 (same regressor and seed as
+        # nonlinear_resit.py, order phase only) and is part of the timing.
+        order = "resit"
+        order_extra = {
+            "resit_order_computed": True,
+            "resit_max_depth": args.resit_max_depth,
+            "resit_n_estimators": args.resit_n_estimators,
+        }
+    elif args.order_source == "resit":
         resit = json.loads(args.order_file.read_text())
         # The order must come from the same simulated data set and priors.
         if (not np.array_equal(np.asarray(resit["B_true"]), B_true)
@@ -745,6 +821,7 @@ def main():
             raise ValueError(f"{args.order_file} does not match this data set / prior set")
         order = resit["causal_order_prior_perfect_resit"]
         order_extra = {
+            "resit_order_computed": False,
             "order_file": str(args.order_file),
             "resit_causal_order": order,
             "running_time_order_resit": resit.get("running_time_prior_perfect_resit"),
@@ -761,6 +838,8 @@ def main():
         revive_dead_targets=args.revive_dead_targets, revive_tol=args.revive_tol,
         loss_type=args.loss_type, penalty=args.penalty, mcp_delta=args.mcp_delta,
         order=order, theta_init=args.theta_init, init_seed=args.seed,
+        resit_options={"seed": args.seed, "max_depth": args.resit_max_depth,
+                       "n_estimators": args.resit_n_estimators},
         return_initialization=True,
     )
     elapsed = time.perf_counter() - start

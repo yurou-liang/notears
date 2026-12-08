@@ -16,6 +16,7 @@ import time
 
 import numpy as np
 from sklearn.ensemble import RandomForestRegressor
+from sklearn.utils import check_array
 
 import lingam
 from lingam.utils import make_prior_knowledge
@@ -59,6 +60,30 @@ def fit_resit(X, prior_knowledge, *, seed, max_depth, n_estimators, alpha):
     # NOTEARS convention used by B_true and count_accuracy.
     B_est = (np.asarray(model.adjacency_matrix_) != 0).astype(float).T
     return B_est, list(map(int, model.causal_order_))
+
+
+def resit_order(X, prior_knowledge, *, seed, max_depth=4, n_estimators=100):
+    """RESIT causal order only (earliest node first), without edge pruning.
+
+    Runs exactly the order phase of lingam.RESIT.fit (prior partial orders,
+    then _estimate_order) with the same regressor and seed as fit_resit, so
+    the order equals causal_order_prior_perfect_resit of the RESIT run on the
+    same data. The pruning phase (_remove_edges) is skipped: the NoCurl
+    pipeline only uses the order. Relies on lingam's private methods
+    (checked against lingam 1.13.0).
+    """
+    regressor = RandomForestRegressor(
+        n_estimators=n_estimators, max_depth=max_depth, random_state=seed, n_jobs=1,
+    )
+    model = lingam.RESIT(regressor=regressor, random_state=seed,
+                         prior_knowledge=prior_knowledge)
+    X = check_array(X)
+    if model._Aknw is not None:
+        if model._Aknw.shape != (X.shape[1], X.shape[1]):
+            raise ValueError("The shape of prior knowledge must be (n_features, n_features)")
+        model._partial_orders = model._extract_partial_orders(model._Aknw)
+    _, order = model._estimate_order(X)
+    return list(map(int, order))
 
 
 def main():

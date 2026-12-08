@@ -104,11 +104,14 @@ PATH_MEASURE="${PATH_MEASURE:-bottleneck}"
 # BOTTLENECK_BETA=0: solve it directly (tagged _bottleneck).
 # BOTTLENECK_BETA>0: smoothing AL - the solver uses the log-sum-exp smoothing
 # (soft max and soft min) starting at this beta, beta x10 with rho up to
-# BOTTLENECK_BETA_MAX; stops at beta_max with smoothed residuals <= h_tol.
-# (d-1)log(d)/beta_max < margin 0.05 (true for 5000 at d <= 50) guarantees the
-# exact B > threshold (tagged _bottleneck_b<beta>to<beta_max>).
+# BOTTLENECK_BETA_MAX; stops at beta_max with smoothed residuals <= PRIOR_TOL.
+# (d-1)log(d)/beta_max + PRIOR_TOL < margin 0.05 (0.038 + 1e-4 at d50, beta_max
+# 5000) guarantees the exact B > threshold (tagged _bottleneck_b<beta>to<beta_max>).
 BOTTLENECK_BETA="${BOTTLENECK_BETA:-50}"
 BOTTLENECK_BETA_MAX="${BOTTLENECK_BETA_MAX:-5000}"
+# AL feasibility tolerance delta of the exist-path inequalities (tagged _ptol<delta>;
+# empty = h_tol 1e-8, the earlier runs).
+PRIOR_TOL="${PRIOR_TOL:-1e-4}"
 GATE_SHARPNESS="${GATE_SHARPNESS:-100}"
 # Gate switch point c (> derivative threshold 0.2 so sub-threshold edges give G ~ 0).
 GATE_CENTER="${GATE_CENTER:-0.25}"
@@ -143,9 +146,12 @@ OP=hard  # soft or hard
 mode="${OP}"
 extra_args=(--op "${OP}" --path_measure "${PATH_MEASURE}")
 measure_tag=""
-# Step-1 causal order: init (our order-guided initialization) and/or resit
-# (read from the RESIT result of the same seed, see run_nonlinear_resit.sh).
+# Step-1 causal order: init (our order-guided initialization) and/or resit.
 ORDER_SOURCES=(resit)  # d10: resit order 0.710 vs own order 0.695; use resit as default
+# resit: 0 = run RESIT (order phase) inside step 1, so its time is in the running
+# time (main setting); 1 = read the order from the RESIT result of the same seed
+# (quick tests; needs run_nonlinear_resit.sh output, RESIT time not included).
+RESIT_ORDER_FROM_FILE="${RESIT_ORDER_FROM_FILE:-0}"
 # Step-2 theta: order_fit = default NOTEARS-MLP fitted under the order without
 # priors, warm start of the prior AL (step 3). projected = earlier variant
 # (only with ORDER_SOURCES=(init); writes the old file names).
@@ -161,6 +167,10 @@ elif [[ "${PATH_MEASURE}" == bottleneck ]]; then
         extra_args+=(--bottleneck_beta "${BOTTLENECK_BETA}" --bottleneck_beta_max "${BOTTLENECK_BETA_MAX}")
         measure_tag+="_b${BOTTLENECK_BETA}to${BOTTLENECK_BETA_MAX}"
     fi
+fi
+if [[ -n "${PRIOR_TOL}" ]]; then
+    extra_args+=(--prior_tol "${PRIOR_TOL}")
+    measure_tag+="_ptol${PRIOR_TOL}"
 fi
 if [[ "${REVIVE_DEAD_TARGETS}" == 1 ]]; then
     extra_args+=(--revive_dead_targets)
@@ -187,7 +197,7 @@ run_experiment() {
     if [[ "${order_source}" != init || "${THETA_INIT}" != projected ]]; then
         stem+="_order${order_source}_${THETA_INIT}"
     fi
-    if [[ "${order_source}" == resit ]]; then
+    if [[ "${order_source}" == resit && "${RESIT_ORDER_FROM_FILE}" == 1 ]]; then
         # RESIT results live in nonlinear_resit_<prior> (as written by
         # run_nonlinear_resit.sh) or in a renamed nonlinear_resit_<prior>_<n>;
         # the first directory holding this seed's file is used. RESIT_DIR overrides.

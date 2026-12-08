@@ -473,3 +473,85 @@ F1 (anneal / gate / RESIT / soft masked):
   - No ρ cap: the 3 previously stuck seeds now finish at ρ 1e7–1e8.
 - **Not solved:** median max ρ is still 1e6–1e8. The smoothed termination at h_tol = 1e-8 brings it back.
 - **Time:** anneal is about 1.3–1.7× gate (d50 3798 vs 2882 s). Plus RESIT order time (d50 about 1060 s for full RESIT); not yet in the totals.
+
+## 2026-12-07: fast DP, prior_tol 1e-4, RESIT order inside step 1
+
+- Smoothed bottleneck DP rewritten as an explicit numpy forward/backward
+  (`_soft_bottleneck_forward` / `_soft_bottleneck_backward`). The forward pass
+  is cached, so residuals() and gradient() share it (before: the DP ran twice
+  per objective evaluation, via torch autograd). Agrees with the old version
+  to 1e-16 (values) / 2e-13 (gradients); d50 forward+backward 38 ms -> 6 ms.
+  Topological-layer vectorization would not help: W > 0 on every allowed
+  entry, so there are d layers with one node each.
+- `--prior_tol 1e-4` (sh: PRIOR_TOL, tag `_ptol1e-4`). Guarantee:
+  (d-1)log d/beta_max + prior_tol < m (0.038 + 1e-4 < 0.05 at d50).
+- `--order_source resit` without `--order_file` runs RESIT (order phase only,
+  `nonlinear_resit.resit_order`, same RF/seed) inside step 1, so
+  running_time_order and the total include it. The order equals the saved
+  RESIT order. `--order_file` (sh: RESIT_ORDER_FROM_FILE=1) keeps the quick-test path.
+- d10 s9 smoke: same edge set/F1; with prior_tol 1e-3 AL time 32.4 -> 22.2 s.
+  RESIT order phase 8.1 s vs 17.3 s for full RESIT incl. pruning.
+
+## 理论：为什么 Gaussian 工作似然在固定 order 下不要求噪声是 Gaussian（2026-12-07，论文用）
+
+### 设定与记号
+
+- 加性噪声模型（ANM）：$x_j=f_j(x_{\mathrm{pa}(j)})+\varepsilon_j$，$j=1,\dots,d$。
+- $\pi^*$：真图的一个拓扑序；$\sigma$：任意候选 order；$x_{<_\sigma j}$：在 $\sigma$ 中排在 $j$ 前的变量。
+- 噪声假设：$\varepsilon_j$ 与 $j$ 的非后代独立（因果充分性），$E[\varepsilon_j]=0$，$E[\varepsilon_j^2]<\infty$。**不假设 Gaussian。**
+- 模型：每个节点有自己的 MLP $g_j(\cdot;\theta_j)$，参数互不共享；order mask 使 $g_j$ 只依赖 $x_{<_\sigma j}$。
+- 残差：$r_j^\sigma=x_j-g_j(x_{<_\sigma j})$。
+- 边强度：$W_{ij}=\big(E[(\partial g_j/\partial x_i)^2]\big)^{1/2}$。
+- $h(\cdot)$：微分熵；负熵（negentropy）$J(r)=\tfrac12\log(2\pi e\,\mathrm{Var}(r))-h(r)\ge 0$，$J(r)=0$ 当且仅当 $r$ 是 Gaussian（方差固定时 Gaussian 熵最大）。
+- 数据项（NV loss，GOLEM-NV 式 profile likelihood）的总体版本：
+  $\mathcal{L}(g)=\tfrac12\sum_j\log \mathrm{MSE}_j(g_j)$，$\mathrm{MSE}_j=E[(r_j)^2]$。
+
+### 命题 1（固定正确 order 时，与噪声分布无关）
+
+设 $\sigma=\pi^*$。则 $\mathcal{L}$ 的总体最优解为 $g_j=f_j$（a.e.），从而 $W_{ij}=0$ 对所有非父节点 $i$ 成立；若满足因果最小性（$f_j$ 确实依赖每个父节点），则 $W_{ij}>0$ 对所有父节点 $i$ 成立。即总体最优解恰好给出真图，对任意（满足上述假设的）噪声分布成立。
+
+证明：
+1. $\mathcal{L}$ 的第 $j$ 项只依赖 $\theta_j$，且 $\log$ 单调，所以最小化 $\mathcal{L}$ ⇔ 对每个 $j$ 分别最小化 $\mathrm{MSE}_j$，即用 $x_{<j}$ 对 $x_j$ 做最小二乘回归。
+2. $E[(x_j-g)^2]=E[(x_j-m_j)^2]+E[(m_j-g)^2]$，$m_j=E[x_j\mid x_{<j}]$（交叉项为 0 只用到条件期望的定义）。所以最优解为 $g_j=m_j$。
+3. 由于 $\pi^*$ 是拓扑序，$\mathrm{pa}(j)\subseteq\{<j\}$ 且 $x_{<j}$ 都是 $j$ 的非后代，故 $E[\varepsilon_j\mid x_{<j}]=0$，于是 $m_j=f_j(x_{\mathrm{pa}(j)})$。∎
+
+补充（正确似然给出同一个解）：若使用真实噪声密度的似然（等价于最小化 $h(r_j)$），对任意 $g$ 记 $\Delta=f_j-g$，则 $r_j=\varepsilon_j+\Delta(x_{<j})$，且 $h(r_j)\ge h(r_j\mid x_{<j})=h(\varepsilon_j)$（$\varepsilon_j\perp x_{<j}$），等号当且仅当 $\Delta$ 为常数。所以固定 order 时，正确似然与 Gaussian 工作似然的最优解相同（都是 $f_j$）；分布不匹配只影响有限样本效率，不影响估计目标。这与 OLS 的经典事实一致：一致性只需 $E[\varepsilon\mid x]=0$，Gaussian 只用于最优效率和精确推断（quasi-likelihood，参见 White 1982）。
+
+### 命题 2（order 不固定时，Gaussian 似然失去 order 一致性）
+
+1. 恒等式：$x\mapsto r^\sigma$ 是三角映射，对角线为 1，Jacobian 行列式为 1，故 $h(r^\sigma)=h(x)$ 对任意 $\sigma$ 成立。
+2. 次可加性：$\sum_j h(r_j^\sigma)\ge h(r^\sigma)=h(x)$，等号当且仅当各残差相互独立。在 $\pi^*$ 下残差为 $\varepsilon$，等号成立；对可识别的非线性 ANM，错误 order 的残差不可能相互独立，严格不等。所以用真实密度的打分 $\sum_j h(r_j^\sigma)$ 对任意噪声分布都在真 order 处唯一最小。
+3. Gaussian 打分：$S_G(\sigma)=\sum_j\tfrac12\log(2\pi e\,\mathrm{Var}(r_j^\sigma))=\sum_j h(r_j^\sigma)+\sum_j J(r_j^\sigma)$。于是
+   $S_G(\pi^*)=h(x)+\sum_j J(\varepsilon_j)$，
+   $S_G(\sigma)=h(x)+\big[\sum_j h(r_j^\sigma)-h(x)\big]+\sum_j J(r_j^\sigma)$。
+   - Gaussian 噪声：$J(\varepsilon_j)=0$，真 order 严格最优。
+   - 非 Gaussian 噪声：真 order 额外付出 $\sum_j J(\varepsilon_j)>0$；错误 order 的残差由多个变量混合而成，可能更接近 Gaussian（$J(r_j^\sigma)$ 更小）。当 $\sum_j J(\varepsilon_j)>[\sum_j h(r_j^\sigma)-h(x)]+\sum_j J(r_j^\sigma)$ 时，Gaussian 打分偏好错误 order。即失去一致性保证（不是一定选错）。
+
+### 直观解释（为什么两种情况不同）
+
+- 固定 order 时，似然只用来回答"用什么函数拟合每个节点"，答案是条件均值，最小二乘对任意噪声都瞄准它。
+- order 不固定时，似然还要回答"哪个 order 对"。最小二乘在**任何** order 下都使残差满足 $E[r_j\mid x_{<j}]=0$，所以均值层面区分不了对错 order；区别在于残差是否与回归变量**独立**（整个分布的性质）。Gaussian 似然只看方差，只能间接比较，且被各 order 不同的负熵项扭曲。
+
+| | 似然要判断的 | 需要的信息 | Gaussian 似然够不够 |
+|---|---|---|---|
+| 固定 order（我们的第 2、3 步） | 哪个 $g_j$ 最好 | 条件均值 | 够 |
+| order 由似然决定（如 soft） | 哪个 factorization 对 | 残差独立性（整个分布） | 不够 |
+
+### 对我们方法的意义（论文可写）
+
+- order 由 RESIT 给出：HSIC 直接检验残差独立性（即命题 2 中的等号条件），不需要噪声密度假设。Gaussian 工作似然只用于固定 order 下的回归（命题 1），所以不会带来 order 偏差；GMM 噪声模型对我们帮助有限，它主要对"order 由似然决定"的方法有用。
+- 边界：命题 1 是总体层面的结论，需要 order 正确；有限样本下还有稀疏惩罚、$L_2$、prior 约束和 MLP 近似误差（这些与噪声分布无关）。重尾噪声会增大有限样本方差。
+- 可检验的预测：非 Gaussian 噪声（Laplace / uniform / Gumbel，单位方差）下，soft 的下降应比我们更明显。计划加 `--noise_type` 做鲁棒性实验（尚未实现）。
+- 参考（写论文时核对具体定理）：White (1982) 误设模型下的 MLE；Peters et al. (2014, JMLR) ANM 可识别性与熵；Ng et al. (2020) GOLEM 的 NV 打分；Peters et al. (2014) / Mooij et al. (2016) RESIT。
+
+## 2026-12-08: full run with fast DP + prior_tol 1e-4 + RESIT order inside step 1
+
+`nonlinear_nocurl_exist_path_pairs/` (new) vs `_slow/` (2026-12-07, old DP, h_tol 1e-8); scratchpad `new_vs_slow.py`.
+- Accuracy unchanged: overall dF1 +0.001 (W/L 5/3, p=0.33); 41/50 identical edge sets; d50 F1 0.624 vs 0.619.
+  100% satisfaction, 50/50 success, min slack 0.0497. vs RESIT +0.118 (43/6).
+- AL: median 8 solves (was 14-16), median max rho 1e3-1e4 (was 1e6-1e8).
+- Time (median min, new includes RESIT order): d10 0.8, d20 4.3, d30 10.8, d40 23.3, d50 53.8
+  (d50 = RESIT order 6.6 + init 11.2 + AL 33.7). Old excl. RESIT: 0.8/4.3/13.3/25.0/64.7; old + full RESIT:
+  1.1/6.1/18.0/34.1/81.8. AL time ratio new/old ~0.6-0.7.
+- Soft baseline: sol_success False on nearly all seeds; d40 runs stop early (2.7-41 min, sat ~55%), so its
+  times are not converged-run times.
